@@ -2,8 +2,8 @@
 
 Run locally:  streamlit run app.py
 """
-import os
 import tempfile
+import time
 from pathlib import Path
 
 import cv2
@@ -12,7 +12,12 @@ import streamlit as st
 from ultralytics import YOLO
 
 from counting import ZoneCounter
-from tracker import open_source, run
+from streamlit_webrtc import RTCConfiguration, WebRtcMode, webrtc_streamer
+import av
+
+from tracker import FrameCounter, open_source, run
+
+RTC = RTCConfiguration({"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]})
 
 SAMPLE = Path(__file__).parent / "samples" / "demo.mp4"
 
@@ -21,6 +26,7 @@ st.set_page_config(page_title="Entrance Tracker", layout="wide")
 
 @st.cache_resource
 def load_model():
+    """Shared model for video files (each run starts a fresh tracker)."""
     return YOLO("yolov8n.pt")
 
 
@@ -33,7 +39,7 @@ st.caption("Counts people walking in and out of a doorway and tracks how many ar
 # ---------------------------------------------------------------- sidebar
 with st.sidebar:
     st.header("1. Video")
-    options = (["Sample video"] if SAMPLE.exists() else []) + ["Upload a video", "Webcam (local only)"]
+    options = (["Sample video"] if SAMPLE.exists() else []) + ["Upload a video", "Live webcam"]
     choice = st.radio("Source", options, label_visibility="collapsed")
     source = None
     if choice == "Sample video":
@@ -49,10 +55,9 @@ with st.sidebar:
             source = st.session_state["upload_path"]
         st.caption("Best results: camera facing the doorway, people walking toward or away from it.")
     else:
-        cam = st.number_input("Camera index", 0, 5, 0)
-        source = int(cam)
-        st.caption("Uses a camera plugged into the computer running the app, so it only works when "
-                   "you run it locally, not on the website.")
+        source = "webcam"
+        st.caption("Press START under the video and allow camera access when your browser asks. "
+                   "Point the camera at a doorway.")
 
     st.header("2. Doorway")
     door_pct = st.slider("Door line (fraction of frame height from the top)", 0.0, 0.90, 0.40, 0.01,
@@ -65,7 +70,9 @@ with st.sidebar:
     blur = st.toggle("Blur people (privacy)", value=True,
                      help="People are blurred on screen. Video is never saved; only counts and times are logged.")
     st.header("4. Run")
-    start = st.button("Start counting", type="primary", width="stretch", disabled=source is None)
+    start = st.button("Start counting", type="primary", width="stretch",
+                      disabled=source is None or source == "webcam",
+                      help="For the live webcam, use the START button under the video instead.")
 
 # ---------------------------------------------------------------- main area
 col_video, col_stats = st.columns([2, 1])
@@ -107,7 +114,38 @@ def show_log(events):
 counter = ZoneCounter(door_pct=door_pct)
 show_metrics(counter)
 
-if source is None:
+if source == "webcam":
+    # One FrameCounter (with its own model and tracker) per browser session and door setting.
+    key = ("live", door_pct, blur)
+    if st.session_state.get("live_key") != key:
+        st.session_state["live_key"] = key
+        st.session_state["live"] = FrameCounter(YOLO("yolov8n.pt"), ZoneCounter(door_pct=door_pct), blur=blur, max_width=640)
+        st.session_state["live_start"] = time.time()
+    live: FrameCounter = st.session_state["live"]
+    t0 = st.session_state["live_start"]
+
+    def on_frame(frame: av.VideoFrame) -> av.VideoFrame:
+        img, _ = live.process(frame.to_ndarray(format="bgr24"), time.time() - t0)
+        return av.VideoFrame.from_ndarray(img, format="bgr24")
+
+    with col_video:
+        ctx = webrtc_streamer(key="entrance-cam", mode=WebRtcMode.SENDRECV, rtc_configuration=RTC,
+                              video_frame_callback=on_frame, async_processing=True,
+                              media_stream_constraints={"video": {"width": 640}, "audio": False})
+    counter = live.counter
+    if ctx.state.playing:
+        while ctx.state.playing:  # refresh the counts while the camera is on
+            entered, exited, events = live.snapshot()
+            show_metrics(counter)
+            show_log(events)
+            time.sleep(0.5)
+    else:
+        show_metrics(counter)
+        df = show_log(live.snapshot()[2])
+        if df is not None:
+            download_slot.download_button("Download log (CSV)", df.to_csv(index=False), "entrance_log.csv",
+                                          width="stretch")
+elif source is None:
     video_slot.info("Choose a video in the sidebar to get started.")
 elif not start:
     # Preview the first frame with the tripwires so the door line can be lined up first.
@@ -121,8 +159,6 @@ elif not start:
             cv2.line(frame, (0, d), (w, d), (255, 255, 255), 3)
             cv2.line(frame, (0, r), (w, r), (0, 255, 0), 3)
             video_slot.image(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), caption="Preview: adjust the door line, then press Start counting.")
-    else:
-        video_slot.info("Press Start counting to open the camera.")
     show_log(st.session_state.get("last_events", []))
 else:
     model = load_model()
@@ -137,7 +173,7 @@ else:
                 show_metrics(counter)
                 show_log(events)
     except RuntimeError as e:
-        video_slot.error(f"{e}. On the website there's no camera: use the sample video or upload one.")
+        video_slot.error(f"{e}. Try a different file (MP4 works best).")
     progress.empty()
     st.session_state["last_events"] = events
     df = show_log(events)

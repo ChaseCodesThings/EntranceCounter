@@ -6,6 +6,8 @@ ultralytics>=8.3
 lap>=0.5
 supervision>=0.25
 streamlit>=1.40
+streamlit-webrtc>=0.60
+av
 pandas
 opencv-python-headless
 pytest

@@ -1,5 +1,11 @@
-streamlit
-ultralytics
-supervision
+# CPU-only PyTorch keeps the install small enough for Streamlit Community Cloud
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
+torchvision
+ultralytics>=8.3
+lap>=0.5
+supervision>=0.25
+streamlit>=1.40
 pandas
 opencv-python-headless
+pytest

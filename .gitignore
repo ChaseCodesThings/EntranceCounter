@@ -2,3 +2,8 @@
 __pycache__/
 .DS_Store
 *.pyc
+.idea/
+.vscode/
+*.log
+attendance_log.csv
+entrance_log.csv

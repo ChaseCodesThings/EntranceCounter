@@ -1,244 +1,148 @@
-import cv2
-import streamlit as st
-import supervision as sv
-from ultralytics import YOLO
-import pandas as pd
-from datetime import datetime
+"""Entrance Tracker: counts people entering and leaving a doorway with YOLO + ByteTrack.
+
+Run locally:  streamlit run app.py
+"""
 import os
-import csv
-import time
+import tempfile
+from pathlib import Path
 
-#Welcome to our code
-# --- CONFIGURATION ---
-PAGE_TITLE = "Occupancy Monitor"
-CSV_FILE = "attendance_log.csv"
-COOLDOWN_SECONDS = 3.0  # No double counts within 3 seconds
+import cv2
+import pandas as pd
+import streamlit as st
+from ultralytics import YOLO
 
-st.set_page_config(page_title=PAGE_TITLE, layout="wide")
+from counting import ZoneCounter
+from tracker import open_source, run
 
-# --- 1. STATE MANAGEMENT ---
-if 'cam_index' not in st.session_state:
-    st.session_state['cam_index'] = 0
-if 'count_in' not in st.session_state:
-    st.session_state['count_in'] = 0
-if 'count_out' not in st.session_state:
-    st.session_state['count_out'] = 0
-if 'recent_events' not in st.session_state:
-    st.session_state['recent_events'] = []
-if 'tracker_state' not in st.session_state:
-    st.session_state['tracker_state'] = {}
+SAMPLE = Path(__file__).parent / "samples" / "demo.mp4"
 
-# Cooldown Timers {tracker_id: timestamp}
-if 'last_entry_time' not in st.session_state:
-    st.session_state['last_entry_time'] = {}
-if 'last_exit_time' not in st.session_state:
-    st.session_state['last_exit_time'] = {}
+st.set_page_config(page_title="Entrance Tracker", layout="wide")
 
-
-def cycle_camera():
-    st.session_state['cam_index'] = (st.session_state['cam_index'] + 1) % 3
-
-
-# --- 2. CORE FUNCTIONS ---
 
 @st.cache_resource
 def load_model():
-    return YOLO('yolov8n.pt')
+    return YOLO("yolov8n.pt")
 
 
-def get_feet_position(bbox):
-    x1, y1, x2, y2 = bbox
-    return int((x1 + x2) / 2), int(y2)
+st.title("Entrance Tracker")
+st.caption("Counts people walking in and out of a doorway and tracks how many are inside. YOLOv8 finds "
+           "people, ByteTrack follows each one, and two tripwires split the frame into outside, doorway and "
+           "inside, so people who linger in the doorway or turn back aren't counted. No facial recognition: "
+           "people are blurred on screen, video is never saved, and only counts and times are logged.")
 
-
-def log_event(event_type, tracker_id):
-    now = datetime.now()
-    time_str = now.strftime("%H:%M:%S")
-    date_str = now.strftime("%Y-%m-%d")
-
-    file_exists = os.path.isfile(CSV_FILE)
-    with open(CSV_FILE, mode='a', newline='') as f:
-        writer = csv.writer(f)
-        if not file_exists:
-            writer.writerow(["Date", "Time", "Event", "ID"])
-        writer.writerow([date_str, time_str, event_type, tracker_id])
-
-    return {"Time": time_str, "Event": event_type, "ID": f"#{tracker_id}"}
-
-
-# --- 3. UI LAYOUT ---
-
-st.title(PAGE_TITLE)
-
+# ---------------------------------------------------------------- sidebar
 with st.sidebar:
-    st.header("Control Panel")
+    st.header("1. Video")
+    options = (["Sample video"] if SAMPLE.exists() else []) + ["Upload a video", "Webcam (local only)"]
+    choice = st.radio("Source", options, label_visibility="collapsed")
+    source = None
+    if choice == "Sample video":
+        source = str(SAMPLE)
+    elif choice == "Upload a video":
+        up = st.file_uploader("MP4, MOV or AVI, ideally under a minute", type=["mp4", "mov", "avi", "m4v"])
+        if up is not None:
+            if st.session_state.get("upload_name") != up.name:
+                tmp = tempfile.NamedTemporaryFile(delete=False, suffix=Path(up.name).suffix)
+                tmp.write(up.getbuffer())
+                tmp.close()
+                st.session_state["upload_path"], st.session_state["upload_name"] = tmp.name, up.name
+            source = st.session_state["upload_path"]
+        st.caption("Best results: camera facing the doorway, people walking toward or away from it.")
+    else:
+        cam = st.number_input("Camera index", 0, 5, 0)
+        source = int(cam)
+        st.caption("Uses a camera plugged into the computer running the app, so it only works when "
+                   "you run it locally, not on the website.")
 
-    st.subheader("Video Source")
-    st.write(f"Current Input: Index {st.session_state['cam_index']}")
-    st.button("Change Video Source", on_click=cycle_camera, use_container_width=True)
+    st.header("2. Doorway")
+    door_pct = st.slider("Door line (fraction of frame height from the top)", 0.0, 0.90, 0.40, 0.01,
+                         help="People above the white line are outside. The green line, a fixed 10% lower, "
+                              "marks the inside. Line the gap up with the doorway threshold.")
+    st.header("3. Settings")
+    capacity = st.number_input("Room capacity (0 = no limit)", 0, 10000, 0,
+                               help="Shows a warning when the number of people inside goes over this.")
+    already_inside = st.number_input("People already inside at the start", 0, 10000, 0)
+    blur = st.toggle("Blur people (privacy)", value=True,
+                     help="People are blurred on screen. Video is never saved; only counts and times are logged.")
+    st.header("4. Run")
+    start = st.button("Start counting", type="primary", width="stretch", disabled=source is None)
 
-    st.divider()
-
-    st.subheader("Calibration")
-    st.caption("Move the zone up or down. The gap is fixed.")
-
-    # --- UPDATED SLIDER LOGIC ---
-    # We limit max to 0.90 so the bottom line (which is +0.10) doesn't go off screen
-    line_door_pct = st.slider("Zone Position (Top Line)", 0.0, 0.90, 0.40, 0.01)
-
-    # Automatically calculate the bottom line with a 0.10 gap
-    line_room_pct = line_door_pct + 0.10
-
-    # Visual feedback removed per request
-    # ----------------------------
-
-    st.divider()
-
-    st.subheader("System Status")
-    run_ai = st.toggle("Active Monitoring", value=False)
-
-    st.divider()
-    if os.path.exists(CSV_FILE):
-        with open(CSV_FILE, "rb") as f:
-            st.download_button("Export CSV Log", f, file_name="attendance_log.csv", use_container_width=True)
-
-# Main Grid
+# ---------------------------------------------------------------- main area
 col_video, col_stats = st.columns([2, 1])
-
+video_slot = col_video.empty()
+progress = col_video.empty()
 with col_stats:
-    st.subheader("Real-Time Metrics")
-    m1, m2 = st.columns(2)
-    # PLACEHOLDERS for instant updates
-    in_metric = m1.empty()
-    out_metric = m2.empty()
-    in_metric.metric("Total Entered", st.session_state['count_in'])
-    out_metric.metric("Total Exited", st.session_state['count_out'])
-
-    st.divider()
-    st.subheader("Activity Log")
-    log_table = st.empty()
-    if st.session_state['recent_events']:
-        df = pd.DataFrame(st.session_state['recent_events'][:8])
-        log_table.dataframe(df, hide_index=True, use_container_width=True)
-
-with col_video:
-    video_placeholder = st.empty()
+    m1, m2, m3 = st.columns(3)
+    in_slot, out_slot, occ_slot = m1.empty(), m2.empty(), m3.empty()
+    alert_slot = st.empty()
+    st.subheader("Activity log")
+    log_slot = st.empty()
+    download_slot = st.empty()
 
 
-# --- 4. MAIN LOOP ---
+def show_metrics(c):
+    inside = max(already_inside + c.entered - c.exited, 0)
+    in_slot.metric("Entered", c.entered)
+    out_slot.metric("Exited", c.exited)
+    occ_slot.metric("Inside now", inside)
+    if capacity and inside > capacity:
+        alert_slot.error(f"Over capacity: {inside} inside, limit {capacity}.")
+    elif capacity and inside >= 0.9 * capacity:
+        alert_slot.warning(f"Near capacity: {inside} of {capacity}.")
+    else:
+        alert_slot.empty()
 
-def main():
-    cap = cv2.VideoCapture(st.session_state['cam_index'])
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
 
-    if not cap.isOpened():
-        video_placeholder.error(f"Error: Video Source {st.session_state['cam_index']} unavailable.")
-        return
+def show_log(events):
+    if events:
+        df = pd.DataFrame(events, columns=["Event", "Person", "Time (s)"])
+        df["Person"] = "#" + df["Person"].astype(str)
+        df["Time (s)"] = df["Time (s)"].round(1)
+        log_slot.dataframe(df.iloc[::-1], hide_index=True, width="stretch", height=300)
+        return df
+    log_slot.caption("No crossings yet.")
+    return None
 
+
+counter = ZoneCounter(door_pct=door_pct)
+show_metrics(counter)
+
+if source is None:
+    video_slot.info("Choose a video in the sidebar to get started.")
+elif not start:
+    # Preview the first frame with the tripwires so the door line can be lined up first.
+    if isinstance(source, str):
+        cap, _, _ = open_source(source)
+        ok, frame = cap.read()
+        cap.release()
+        if ok:
+            h, w = frame.shape[:2]
+            d, r = counter.lines(h)
+            cv2.line(frame, (0, d), (w, d), (255, 255, 255), 3)
+            cv2.line(frame, (0, r), (w, r), (0, 255, 0), 3)
+            video_slot.image(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), caption="Preview: adjust the door line, then press Start counting.")
+    else:
+        video_slot.info("Press Start counting to open the camera.")
+    show_log(st.session_state.get("last_events", []))
+else:
     model = load_model()
-
-    # Annotators
-    tracker = sv.ByteTrack()
-    box_an = sv.BoxAnnotator(thickness=3)  # Thicker for presentation
-    label_an = sv.LabelAnnotator(text_scale=0.6, text_color=sv.Color.BLACK)
-
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            video_placeholder.error("Video stream disconnected.")
-            break
-
-        h, w = frame.shape[:2]
-
-        # CALCULATE LINES (Updated to use the auto-calculated variable)
-        door_y = int(h * line_door_pct)
-        room_y = int(h * line_room_pct)
-
-        # Draw Lines (Thicker for visibility)
-        cv2.line(frame, (0, door_y), (w, door_y), (255, 255, 255), 3)
-        cv2.line(frame, (0, room_y), (w, room_y), (0, 255, 0), 3)
-
-        # Add Labels to the Video Feed
-        cv2.putText(frame, "DOOR ZONE", (10, door_y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-        cv2.putText(frame, "ROOM ZONE", (10, room_y + 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-
-        if run_ai:
-            results = model(frame, verbose=False)[0]
-            dets = sv.Detections.from_ultralytics(results)
-            dets = tracker.update_with_detections(dets)
-
-            current_states = {}
-            current_time = time.time()
-
-            for i, (tid, cid) in enumerate(zip(dets.tracker_id, dets.class_id)):
-                # GUARD CLAUSE: Only Humans
-                if cid != 0: continue
-
-                bbox = dets.xyxy[i]
-                _, feet_y = get_feet_position(bbox)
-
-                # Determine Zone
-                if feet_y < door_y:
-                    curr_pos = "OUTSIDE"
-                elif feet_y < room_y:
-                    curr_pos = "BETWEEN"
-                else:
-                    curr_pos = "INSIDE"
-
-                current_states[tid] = curr_pos
-
-                # LOGIC
-                prev_pos = st.session_state['tracker_state'].get(tid)
-
-                if prev_pos:
-                    # ENTRY LOGIC
-                    if (prev_pos == "OUTSIDE" or prev_pos == "BETWEEN") and curr_pos == "INSIDE":
-                        # CHECK COOLDOWN
-                        last_time = st.session_state['last_entry_time'].get(tid, 0)
-                        if current_time - last_time > COOLDOWN_SECONDS:
-                            st.session_state['count_in'] += 1
-                            st.session_state['recent_events'].insert(0, log_event("ENTRY", tid))
-                            st.session_state['last_entry_time'][tid] = current_time  # Set Timer
-
-                            # Update UI
-                            in_metric.metric("Total Entered", st.session_state['count_in'])
-                            df = pd.DataFrame(st.session_state['recent_events'][:8])
-                            log_table.dataframe(df, hide_index=True, use_container_width=True)
-
-                    # EXIT LOGIC
-                    elif (prev_pos == "INSIDE" or prev_pos == "BETWEEN") and curr_pos == "OUTSIDE":
-                        # CHECK COOLDOWN
-                        last_time = st.session_state['last_exit_time'].get(tid, 0)
-                        if current_time - last_time > COOLDOWN_SECONDS:
-                            st.session_state['count_out'] += 1
-                            st.session_state['recent_events'].insert(0, log_event("EXIT", tid))
-                            st.session_state['last_exit_time'][tid] = current_time  # Set Timer
-
-                            # Update UI
-                            out_metric.metric("Total Exited", st.session_state['count_out'])
-                            df = pd.DataFrame(st.session_state['recent_events'][:8])
-                            log_table.dataframe(df, hide_index=True, use_container_width=True)
-
-            # Update Memory
-            st.session_state['tracker_state'].update(current_states)
-
-            # Visuals
-            labels = []
-            for tid, cid in zip(dets.tracker_id, dets.class_id):
-                object_name = model.names[cid]
-                if cid == 0:
-                    labels.append(f"#{tid} Person")
-                else:
-                    labels.append(f"{object_name}")
-
-            frame = box_an.annotate(frame, dets)
-            frame = label_an.annotate(frame, dets, labels=labels)
-
-        video_placeholder.image(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), channels="RGB")
-
-    cap.release()
-
-
-if __name__ == "__main__":
-    main()
+    events = []
+    try:
+        for res in run(source, model, counter, blur=blur):
+            video_slot.image(cv2.cvtColor(res.frame, cv2.COLOR_BGR2RGB))
+            if res.total:
+                progress.progress(min(res.index / res.total, 1.0), text=f"Frame {res.index} of {res.total}")
+            if res.events:
+                events += res.events
+                show_metrics(counter)
+                show_log(events)
+    except RuntimeError as e:
+        video_slot.error(f"{e}. On the website there's no camera: use the sample video or upload one.")
+    progress.empty()
+    st.session_state["last_events"] = events
+    df = show_log(events)
+    show_metrics(counter)
+    col_video.success(f"Done: {counter.entered} entered, {counter.exited} exited.")
+    if df is not None:
+        download_slot.download_button("Download log (CSV)", df.to_csv(index=False), "entrance_log.csv",
+                                      width="stretch")

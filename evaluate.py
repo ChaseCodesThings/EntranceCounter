@@ -19,11 +19,12 @@ def main():
     ap.add_argument("--true-out", type=int, required=True)
     ap.add_argument("--door", type=float, default=0.40, help="door line position, 0-0.9 of frame height")
     ap.add_argument("--conf", type=float, default=0.35)
+    ap.add_argument("--imgsz", type=int, default=640, help="YOLO input size (the live webcam uses 416)")
     args = ap.parse_args()
 
     counter = ZoneCounter(door_pct=args.door)
     model = YOLO("yolov8n.pt")
-    for res in run(args.video, model, counter, conf=args.conf, draw=False):
+    for res in run(args.video, model, counter, conf=args.conf, draw=False, imgsz=args.imgsz):
         for ev, tid, t in res.events:
             print(f"{t:7.2f}s  {ev:5s}  person #{tid}")
 

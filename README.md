@@ -3,7 +3,7 @@
 Counts people walking in and out of a doorway, and how many are inside, from an ordinary
 (non-overhead) camera. Built with YOLOv8, ByteTrack and Streamlit.
 
-**Live demo:** [LIVE LINK] — choose **Live webcam** and press START (your browser asks for camera access), or use the sample video.
+**Live demo:** https://entrancetracker.streamlit.app/ — choose **Live webcam** and press START (your browser asks for camera access), or use the sample video.
 
 ![demo](docs/demo.gif)
 
